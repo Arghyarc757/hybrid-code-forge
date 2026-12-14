@@ -1,4 +1,4 @@
-# Multi-Agent Dev Studio
+# Hybrid Code Forge
 
 A stateful, hybrid-inference **LangGraph** coding orchestration engine with a **FastAPI** backend and **React (Vite)** control panel. Designed to make small local models (7B) viable for multi-file software generation by combining frontier cloud reasoning with dependency-scoped local execution, deterministic test verification, and disk-backed state checkpointing.
 
@@ -18,43 +18,43 @@ graph TD
 ```
 
 ### Role & Inference Split
-* **Architect (Cloud — NVIDIA NIM):** Indexes the target directory, designs the technical spec (`ARCHITECTURE.md`), and breaks the build into an ordered list of `FileTask` items with explicit local dependencies.
-* **Developer (Local — Ollama):** Generates code one file at a time using `qwen2.5-coder:7b` on local VRAM. Injects only declared dependency files to prevent context-window overflow, and uses Search/Replace diff patching (with full-rewrite fallback) during bug-fix loops.
-* **Reviewer (Cloud — NVIDIA NIM):** Performs structured JSON code reviews, scopes re-reviews to recently patched files, and triages failing terminal stack traces to pinpoint the exact broken file.
-* **Tester (Deterministic — Pure Python):** Executes your configured shell command (`npx vitest run`, `mvn test`, `pytest`, etc.) locally with zero LLM hallucination and feeds real `stdout`/`stderr` back into the triage loop.
+- **Architect (Cloud — NVIDIA NIM):** Indexes the target directory, designs the technical spec (`ARCHITECTURE.md`), and breaks the build into an ordered list of `FileTask` items with explicit local dependencies.
+- **Developer (Local — Ollama):** Generates code one file at a time using `qwen2.5-coder:7b` on local VRAM. Injects only declared dependency files to prevent context-window overflow, and uses Search/Replace diff patching (with full-rewrite fallback) during bug-fix loops.
+- **Reviewer (Cloud — NVIDIA NIM):** Performs structured JSON code reviews, scopes re-reviews to recently patched files, and triages failing terminal stack traces to pinpoint the exact broken file.
+- **Tester (Deterministic — Pure Python):** Executes your configured shell command (`npx vitest run`, `mvn test`, `pytest`, etc.) locally with zero LLM hallucination and feeds real `stdout`/`stderr` back into the triage loop.
 
 ---
 
 ## Key Features
 
-* **Hybrid Cloud + Local Routing with Fallbacks:** Cached LLM clients (`@lru_cache`) with automatic fallback to local Ollama if a cloud endpoint hits rate limits or `503` queue timeouts.
-* **Context Slicing:** Isolates each file generation task to its specific instructions and imported dependency files, keeping 7B local models fast and accurate.
-* **Human-in-the-Loop Approval:** Pauses the LangGraph state machine after the Architect finishes (`interrupt_after=["architect"]`) so you can inspect the plan before any code is written.
-* **Disk Checkpointing & Live Checklists:** Persists full graph state to `.agent_state.json` and updates a human-readable `PROGRESS.md` checklist after every node, allowing seamless resumption via `/api/resume` even after server restarts.
-* **Real-Time SSE Streaming:** Streams both node-level updates and throttled token-generation heartbeats (`stream_mode=["updates", "messages"]`) directly to the React UI.
-* **Language-Agnostic Testing:** Works out of the box with JavaScript/React (`npx vitest run`), Java/Spring Boot (`mvn test` / `gradle test`), Python (`pytest`), or custom build commands.
+- **Hybrid Cloud + Local Routing with Fallbacks:** Cached LLM clients (`@lru_cache`) with automatic fallback to local Ollama if a cloud endpoint hits rate limits or `503` queue timeouts.
+- **Context Slicing:** Isolates each file generation task to its specific instructions and imported dependency files, keeping 7B local models fast and accurate.
+- **Human-in-the-Loop Approval:** Pauses the LangGraph state machine after the Architect finishes (`interrupt_after=["architect"]`) so you can inspect the plan before any code is written.
+- **Disk Checkpointing & Live Checklists:** Persists full graph state to `.agent_state.json` and updates a human-readable `PROGRESS.md` checklist after every node, allowing seamless resumption via `/api/resume` even after server restarts.
+- **Real-Time SSE Streaming:** Streams both node-level updates and throttled token-generation heartbeats (`stream_mode=["updates", "messages"]`) directly to the React UI.
+- **Language-Agnostic Testing:** Works out of the box with JavaScript/React (`npx vitest run`), Java/Spring Boot (`mvn test` / `gradle test`), Python (`pytest`), or custom build commands.
 
 ---
 
 ## Tech Stack
 
-* **Orchestration:** LangGraph, LangChain (`langchain-openai`, `langchain-ollama`), Pydantic
-* **Backend:** Python 3.11+, FastAPI, Uvicorn, Server-Sent Events (SSE)
-* **Frontend:** React, Vite
-* **Inference:** NVIDIA NIM API (Cloud) + Ollama (Local GPU)
+- **Orchestration:** LangGraph, LangChain (`langchain-openai`, `langchain-ollama`), Pydantic
+- **Backend:** Python 3.11+, FastAPI, Uvicorn, Server-Sent Events (SSE)
+- **Frontend:** React, Vite
+- **Inference:** NVIDIA NIM API (Cloud) + Ollama (Local GPU)
 
 ---
 
 ## Getting Started
 
 ### 1. Prerequisites
-* **Python 3.11+**
-* **Node.js 18+** (for the React UI and any JS/TS target projects)
-* **Ollama** installed and running locally with a coding model pulled:
+- **Python 3.11+**
+- **Node.js 18+** (for the React UI and any JS/TS target projects)
+- **Ollama** installed and running locally with a coding model pulled:
   ```bash
   ollama pull qwen2.5-coder:7b
   ```
-* An **NVIDIA NIM API Key** (for cloud Architect/Reviewer roles)
+- An **NVIDIA NIM API Key** (for cloud Architect/Reviewer roles)
 
 > **Optional (8GB VRAM GPU Optimization):** Enable Flash Attention and 8-bit KV caching in Ollama so `qwen2.5-coder:7b` stays comfortably in VRAM with a 16K context window:
 > ```powershell
@@ -66,8 +66,8 @@ graph TD
 ### 2. Backend Setup
 ```bash
 # Clone the repository
-git clone [https://github.com/Arghyarc757/](https://github.com/Arghyarc757/)<your-repo-name>.git
-cd <your-repo-name>
+git clone [https://github.com/Arghyarc757/hybrid-code-forge.git](https://github.com/Arghyarc757/hybrid-code-forge.git)
+cd hybrid-code-forge
 
 # Create and activate virtual environment
 python -m venv .venv
@@ -77,7 +77,7 @@ python -m venv .venv
 source .venv/bin/activate
 
 # Install dependencies
-pip install fastapi uvicorn python-dotenv pydantic langgraph langchain-openai langchain-ollama
+pip install -r requirements.txt
 ```
 
 Create a `.env` file in the project root:
@@ -116,16 +116,22 @@ Open **`http://localhost:5173`** in your browser.
 ## Generated Project Artifacts
 
 Inside every target project directory, the engine automatically maintains:
-* `ARCHITECTURE.md` — Technical overview generated by the Architect.
-* `PROGRESS.md` — Live Markdown checklist tracking completed files, review status, and test results.
-* `.agent_state.json` — Serialized LangGraph state for deterministic resumption.
-* `PROJECT_HANDOFF.md` — Final build summary and run instructions generated by the Debrief node.
+- `ARCHITECTURE.md` — Technical overview generated by the Architect.
+- `PROGRESS.md` — Live Markdown checklist tracking completed files, review status, and test results.
+- `.agent_state.json` — Serialized LangGraph state for deterministic resumption.
+- `PROJECT_HANDOFF.md` — Final build summary and run instructions generated by the Debrief node.
 
 ---
 
 ## Current Limitations & Roadmap
 
-* [ ] **In-Place File Editing for Existing Repos:** Currently, initial `FileTask` execution writes full files; adding diff-based editing for pre-existing files is planned.
-* [ ] **Whitespace-Tolerant Diff Patching:** Upgrading `_apply_patches` from strict substring matching to whitespace-normalized / line-range matching to reduce full-rewrite fallbacks on 7B models.
-* [ ] **Run Cancellation:** Adding an abort controller / cancel endpoint to halt active builds from the UI.
-* [ ] **Path Traversal Guardrails:** Enforcing `.resolve()` boundary checks so generated paths cannot escape `project_dir`.
+- [ ] **In-Place File Editing for Existing Repos:** Currently, initial `FileTask` execution writes full files; adding diff-based editing for pre-existing files is planned.
+- [ ] **Whitespace-Tolerant Diff Patching:** Upgrading `_apply_patches` from strict substring matching to whitespace-normalized / line-range matching to reduce full-rewrite fallbacks on 7B models.
+- [ ] **Run Cancellation:** Adding an abort controller / cancel endpoint to halt active builds from the UI.
+- [ ] **Path Traversal Guardrails:** Enforcing `.resolve()` boundary checks so generated paths cannot escape `project_dir`.
+
+---
+
+## License
+
+This project is licensed under the [MIT License](LICENSE).
