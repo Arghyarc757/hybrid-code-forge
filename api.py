@@ -2,16 +2,19 @@ import json
 import traceback
 import uuid
 from pathlib import Path
-from fastapi import FastAPI, HTTPException
+from typing import List, Optional
+
+from fastapi import Body, FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
+from core.schemas import FileTask
+from core.workspace import save_checkpoint
 from graph import build_agent_graph
 
-app = FastAPI(title="Multi-Agent Dev Studio API")
+app = FastAPI(title="Hybrid Code Forge API")
 
-# Allow Vite React dev server
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["http://localhost:5173"],
@@ -20,21 +23,56 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# In-memory store for active local sessions (thread_id -> compiled graph)
-SESSIONS = {}
+DEFAULT_CONFIG = {
+    "test_command": "npx vitest run",
+    "max_retries": 3,
+    "arch_provider": "NVIDIA NIM (Cloud)",
+    "arch_model": "moonshotai/kimi-k3.1-pro",
+    "dev_provider": "NVIDIA NIM (Cloud)",
+    "dev_model": "nvidia/nemotron-3.5-lightning-30b-a3b",
+    "rev_provider": "NVIDIA NIM (Cloud)",
+    "rev_model": "nvidia/nemotron-3.5-super-vl-120b-a12b",
+}
+
+# thread_id -> {"graph": compiled_graph, "proj_path": Path}
+SESSIONS: dict = {}
 
 
 class PlanRequest(BaseModel):
     task: str
     project_dir: str
-    test_command: str = "npx vitest run"
-    max_retries: int = 3
-    arch_provider: str = "NVIDIA NIM (Cloud)"
-    arch_model: str = "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning"
-    dev_provider: str = "Ollama (Local)"
-    dev_model: str = "qwen2.5-coder:7b"
-    rev_provider: str = "NVIDIA NIM (Cloud)"
-    rev_model: str = "meta/llama-3.3-70b-instruct"
+    test_command: str = DEFAULT_CONFIG["test_command"]
+    max_retries: int = DEFAULT_CONFIG["max_retries"]
+    arch_provider: str = DEFAULT_CONFIG["arch_provider"]
+    arch_model: str = DEFAULT_CONFIG["arch_model"]
+    dev_provider: str = DEFAULT_CONFIG["dev_provider"]
+    dev_model: str = DEFAULT_CONFIG["dev_model"]
+    rev_provider: str = DEFAULT_CONFIG["rev_provider"]
+    rev_model: str = DEFAULT_CONFIG["rev_model"]
+
+
+class PlanReviseRequest(BaseModel):
+    feedback: str = ""
+    tasks: Optional[List[FileTask]] = None
+    architecture: Optional[str] = None
+
+
+class BuildOverrideRequest(BaseModel):
+    tasks: Optional[List[FileTask]] = None
+    architecture: Optional[str] = None
+
+
+def _extract_plan_response(thread_id: str, graph, config) -> dict:
+    snapshot = graph.get_state(config).values
+    tasks = snapshot.get("pending_tasks", [])
+    return {
+        "thread_id": thread_id,
+        "architecture": snapshot.get("architecture", ""),
+        "assumptions": snapshot.get("assumptions", []),
+        "risks": snapshot.get("risks", []),
+        "tasks": tasks,
+        "pending_files": [t["path"] for t in tasks],
+    }
 
 
 def _stream_graph_events(graph, initial_input, config, intro_msg: str = ""):
@@ -70,6 +108,7 @@ def _stream_graph_events(graph, initial_input, config, intro_msg: str = ""):
                             "completed_files": output.get("completed_files"),
                             "target_fix_file": output.get("target_fix_file"),
                             "feedback": output.get("feedback"),
+                            "env_error": output.get("env_error"),
                             "tests_passed": output.get("tests_passed"),
                             "last_log": output.get("last_log"),
                             "debrief": output.get("debrief_notes"),
@@ -84,11 +123,18 @@ def _stream_graph_events(graph, initial_input, config, intro_msg: str = ""):
     return StreamingResponse(event_stream(), media_type="text/event-stream")
 
 
+@app.get("/api/defaults")
+def get_defaults():
+    """Single source of truth for frontend model/provider defaults."""
+    return DEFAULT_CONFIG
+
+
 @app.post("/api/plan")
 def create_plan(req: PlanRequest):
     print(f"\n[API] /api/plan received | Architect={req.arch_provider} ({req.arch_model})", flush=True)
     try:
         thread_id = str(uuid.uuid4())
+        proj_path = Path(req.project_dir.strip().strip('"').strip("'"))
         graph = build_agent_graph(
             project_dir=req.project_dir,
             architect_cfg=(req.arch_provider, req.arch_model),
@@ -97,35 +143,74 @@ def create_plan(req: PlanRequest):
             test_command=req.test_command,
             max_fix_attempts=req.max_retries,
         )
-        SESSIONS[thread_id] = graph
+        SESSIONS[thread_id] = {"graph": graph, "proj_path": proj_path}
         config = {"configurable": {"thread_id": thread_id}}
 
-        architecture = ""
-        pending_files = []
+        for _ in graph.stream({"task": req.task, "plan_feedback": "", "env_error": ""}, config):
+            pass
 
-        for event in graph.stream({"task": req.task}, config):
-            for _, output in event.items():
-                if isinstance(output, dict) and "architecture" in output:
-                    architecture = output["architecture"]
-                    pending_files = [t["path"] for t in output.get("pending_tasks", [])]
+        return _extract_plan_response(thread_id, graph, config)
+    except Exception as e:
+        traceback.print_exc()
+        raise HTTPException(status_code=500, detail=f"{type(e).__name__}: {e}")
 
-        return {
-            "thread_id": thread_id,
-            "architecture": architecture,
-            "pending_files": pending_files,
-        }
+
+@app.post("/api/plan/{thread_id}/revise")
+def revise_plan(thread_id: str, req: PlanReviseRequest):
+    """Send user edits/feedback back to Architect for re-evaluation, then pause again."""
+    session = SESSIONS.get(thread_id)
+    if not session:
+        raise HTTPException(status_code=404, detail="Session not found. Run Plan first.")
+
+    graph = session["graph"]
+    config = {"configurable": {"thread_id": thread_id}}
+
+    feedback_text = (
+        req.feedback.strip()
+        or "Validate and synchronize dependencies and ARCHITECTURE.md with the user-edited task list."
+    )
+    updates: dict = {"plan_feedback": feedback_text}
+    if req.tasks is not None:
+        updates["pending_tasks"] = [t.model_dump() for t in req.tasks]
+    if req.architecture is not None:
+        updates["architecture"] = req.architecture
+
+    try:
+        graph.update_state(config, updates)
+        for _ in graph.stream(None, config):
+            pass
+        return _extract_plan_response(thread_id, graph, config)
     except Exception as e:
         traceback.print_exc()
         raise HTTPException(status_code=500, detail=f"{type(e).__name__}: {e}")
 
 
 @app.post("/api/build/{thread_id}")
-def approve_and_build(thread_id: str):
-    graph = SESSIONS.get(thread_id)
-    if not graph:
+def approve_and_build(
+    thread_id: str,
+    req: Optional[BuildOverrideRequest] = Body(default=None),
+):
+    """Approve the current plan (optionally applying direct user edits as-is) and start building."""
+    session = SESSIONS.get(thread_id)
+    if not session:
         raise HTTPException(status_code=404, detail="Session not found. Run Plan first.")
 
+    graph = session["graph"]
+    proj_path = session["proj_path"]
     config = {"configurable": {"thread_id": thread_id}}
+
+    updates: dict = {"plan_feedback": ""}
+    if req is not None:
+        if req.tasks is not None:
+            updates["pending_tasks"] = [t.model_dump() for t in req.tasks]
+        if req.architecture is not None:
+            updates["architecture"] = req.architecture
+            (proj_path / "ARCHITECTURE.md").write_text(req.architecture, encoding="utf-8")
+
+    graph.update_state(config, updates)
+    if req is not None and (req.tasks is not None or req.architecture is not None):
+        save_checkpoint(proj_path, dict(graph.get_state(config).values), "developer")
+
     return _stream_graph_events(graph, None, config)
 
 
@@ -139,6 +224,7 @@ def resume_project(req: PlanRequest):
     ckpt = json.loads(ckpt_file.read_text(encoding="utf-8"))
     next_node = ckpt.get("next_node", "tester")
     saved_state = ckpt["state"]
+    saved_state.setdefault("env_error", "")
 
     if next_node == "done":
         raise HTTPException(status_code=400, detail="Project is already marked done in PROGRESS.md.")

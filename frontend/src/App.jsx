@@ -1,28 +1,97 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 const PROVIDERS = ["NVIDIA NIM (Cloud)", "Ollama (Local)"];
 const API_BASE = "http://localhost:8000";
+const PIPELINE_STAGES = ["architect", "plan_review", "developer", "reviewer", "tester", "debrief"];
+
+const TEST_PRESETS = [
+  { label: "Vitest", cmd: "npx vitest run" },
+  { label: "Pytest", cmd: "pytest" },
+  { label: "Maven", cmd: "mvn test" },
+];
+
+const toEditableTasks = (tasks = []) =>
+  tasks.map((t) => ({
+    path: t.path || "",
+    instructions: t.instructions || "",
+    depsText: (t.dependencies || []).join(", "),
+  }));
+
+const serializeTasks = (editableTasks = []) =>
+  editableTasks
+    .filter((t) => t.path.trim())
+    .map((t) => ({
+      path: t.path.trim(),
+      instructions: t.instructions.trim(),
+      dependencies: t.depsText
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean),
+    }));
 
 export default function App() {
-  // Workspace & Model Settings
+  // Workspace & Model Settings (synced with /api/defaults on mount)
   const [projectDir, setProjectDir] = useState("L:\\Documents\\VS Code\\my-new-app");
   const [testCmd, setTestCmd] = useState("npx vitest run");
   const [maxRetries, setMaxRetries] = useState(3);
 
   const [archProvider, setArchProvider] = useState(PROVIDERS[0]);
-  const [archModel, setArchModel] = useState("nvidia/nemotron-3-nano-omni-30b-a3b-reasoning");
-  const [devProvider, setDevProvider] = useState(PROVIDERS[1]);
-  const [devModel, setDevModel] = useState("qwen2.5-coder:7b");
+  const [archModel, setArchModel] = useState("moonshotai/kimi-k3.1-pro");
+  const [devProvider, setDevProvider] = useState(PROVIDERS[0]);
+  const [devModel, setDevModel] = useState("nvidia/nemotron-3.5-lightning-30b-a3b");
   const [revProvider, setRevProvider] = useState(PROVIDERS[0]);
-  const [revModel, setRevModel] = useState("meta/llama-3.3-70b-instruct");
+  const [revModel, setRevModel] = useState("nvidia/nemotron-3.5-super-vl-120b-a12b");
 
-  // Run State
+  // Run & Plan State
   const [task, setTask] = useState("");
   const [threadId, setThreadId] = useState(null);
   const [architecture, setArchitecture] = useState("");
-  const [pendingFiles, setPendingFiles] = useState([]);
+  const [assumptions, setAssumptions] = useState([]);
+  const [risks, setRisks] = useState([]);
+  const [planTasks, setPlanTasks] = useState([]);
+  const [planFeedback, setPlanFeedback] = useState("");
   const [logs, setLogs] = useState([]);
-  const [status, setStatus] = useState("idle"); // idle | planning | awaiting_approval | building | done
+  const [activeNode, setActiveNode] = useState("");
+  // idle | planning | revising | awaiting_approval | building | done
+  const [status, setStatus] = useState("idle");
+
+  const abortRef = useRef(null);
+  const logEndRef = useRef(null);
+
+  // Sync defaults from FastAPI single source of truth
+  useEffect(() => {
+    const controller = new AbortController();
+    fetch(`${API_BASE}/api/defaults`, { signal: controller.signal })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (!d) return;
+        setArchProvider(d.arch_provider);
+        setArchModel(d.arch_model);
+        setDevProvider(d.dev_provider);
+        setDevModel(d.dev_model);
+        setRevProvider(d.rev_provider);
+        setRevModel(d.rev_model);
+        setTestCmd(d.test_command);
+        setMaxRetries(d.max_retries);
+      })
+      .catch((err) => {
+        if (err.name !== "AbortError") {
+          console.warn("Could not load /api/defaults:", err);
+        }
+      });
+
+    return () => {
+      controller.abort();
+      if (abortRef.current && !abortRef.current.signal.aborted) {
+        abortRef.current.abort();
+      }
+    };
+  }, []);
+
+  // Auto-scroll live log console
+  useEffect(() => {
+    logEndRef.current?.scrollIntoView({ behavior: "smooth" });
+  }, [logs]);
 
   const buildPayload = () => ({
     task,
@@ -36,6 +105,14 @@ export default function App() {
     rev_provider: revProvider,
     rev_model: revModel,
   });
+
+  const applyPlanResponse = (data) => {
+    setThreadId(data.thread_id);
+    setArchitecture(data.architecture || "");
+    setAssumptions(data.assumptions || []);
+    setRisks(data.risks || []);
+    setPlanTasks(toEditableTasks(data.tasks || []));
+  };
 
   // Shared SSE reader for both /api/build and /api/resume
   const consumeEventStream = async (res) => {
@@ -53,11 +130,16 @@ export default function App() {
 
       for (const part of parts) {
         if (!part.startsWith("data: ")) continue;
-        const evt = JSON.parse(part.slice(6));
+        let evt;
+        try {
+          evt = JSON.parse(part.slice(6));
+        } catch {
+          continue;
+        }
 
-        // Live token heartbeat (updates last line in-place)
         if (evt.node === "stream") {
-          const statusLine = `[${evt.active_node.toUpperCase()}] Generating... (${evt.chunks} chunks)`;
+          setActiveNode(evt.active_node || "");
+          const statusLine = `[${(evt.active_node || "agent").toUpperCase()}] Generating... (${evt.chunks} chunks)`;
           setLogs((prev) => {
             if (prev.length > 0 && prev[prev.length - 1].includes("Generating...")) {
               return [...prev.slice(0, -1), statusLine];
@@ -68,36 +150,28 @@ export default function App() {
         }
 
         if (evt.node === "done") {
+          setActiveNode("");
           setLogs((prev) => [...prev, `[SYSTEM] Build complete in ${projectDir}`]);
           setStatus("done");
         } else if (evt.node === "error") {
+          setActiveNode("");
           setLogs((prev) => [...prev, `[ERROR] ${evt.error}`]);
           setStatus("idle");
         } else {
+          if (evt.node !== "system") setActiveNode(evt.node);
           const lines = [];
-          if (evt.last_log) {
-            lines.push(`[${evt.node.toUpperCase()}] ${evt.last_log}`);
-          } else {
-            lines.push(`[${evt.node.toUpperCase()}] completed`);
-          }
-          if (evt.target_fix_file) {
-            lines.push(`  [TRIAGE] Target file: ${evt.target_fix_file}`);
-          }
-          if (evt.completed_files?.length) {
-            lines.push(`  Files: ${evt.completed_files.join(", ")}`);
-          }
-          if (evt.feedback) {
-            lines.push(`  [DETAILS]\n${evt.feedback}`);
-          }
-          if (evt.tests_passed) {
-            lines.push(`  Tests: PASSED`);
-          }
-          if (evt.debrief?.length) {
-            lines.push(`  [HANDOFF]\n${evt.debrief[0]}`);
-          }
+          lines.push(
+            evt.last_log
+              ? `[${evt.node.toUpperCase()}] ${evt.last_log}`
+              : `[${evt.node.toUpperCase()}] completed`
+          );
+          if (evt.target_fix_file) lines.push(`  [TRIAGE] Target file: ${evt.target_fix_file}`);
+          if (evt.completed_files?.length) lines.push(`  Files: ${evt.completed_files.join(", ")}`);
+          if (evt.feedback) lines.push(`  [DETAILS]\n${evt.feedback}`);
+          if (evt.tests_passed) lines.push(`  Tests: PASSED`);
+          if (evt.debrief?.length) lines.push(`  [HANDOFF]\n${evt.debrief[0]}`);
 
           setLogs((prev) => {
-            // Clear the temporary "Generating..." line when the node finishes
             const cleaned =
               prev.length > 0 && prev[prev.length - 1].includes("Generating...")
                 ? prev.slice(0, -1)
@@ -112,8 +186,13 @@ export default function App() {
   const handlePlan = async () => {
     if (!task.trim()) return;
     setStatus("planning");
+    setActiveNode("architect");
     setLogs(["[Architect] Indexing repo and designing file plan..."]);
     setArchitecture("");
+    setAssumptions([]);
+    setRisks([]);
+    setPlanTasks([]);
+    setPlanFeedback("");
     setThreadId(null);
 
     try {
@@ -124,23 +203,60 @@ export default function App() {
       });
       if (!res.ok) throw new Error(`HTTP ${res.status}: ${await res.text()}`);
       const data = await res.json();
-      setThreadId(data.thread_id);
-      setArchitecture(data.architecture);
-      setPendingFiles(data.pending_files || []);
+      applyPlanResponse(data);
+      setActiveNode("plan_review");
       setLogs((prev) => [
         ...prev,
-        `[Architect] Ready. Queued ${data.pending_files?.length || 0} files.`,
+        `[Architect] Ready. Queued ${data.tasks?.length || 0} files. Review assumptions/tasks before building.`,
       ]);
       setStatus("awaiting_approval");
     } catch (err) {
+      setActiveNode("");
       setLogs((prev) => [...prev, `[Error] ${err.message}`]);
       setStatus("idle");
     }
   };
 
+  const handleRevisePlan = async () => {
+    if (!threadId) return;
+    setStatus("revising");
+    setActiveNode("architect");
+    setLogs((prev) => [...prev, "[Architect] Re-evaluating plan with your edits/feedback..."]);
+
+    try {
+      const res = await fetch(`${API_BASE}/api/plan/${threadId}/revise`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          feedback: planFeedback,
+          tasks: serializeTasks(planTasks),
+          architecture,
+        }),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}: ${await res.text()}`);
+      const data = await res.json();
+      applyPlanResponse(data);
+      setPlanFeedback("");
+      setActiveNode("plan_review");
+      setLogs((prev) => [
+        ...prev,
+        `[Architect] Plan revised (${data.tasks?.length || 0} files). Review again or approve.`,
+      ]);
+      setStatus("awaiting_approval");
+    } catch (err) {
+      setActiveNode("plan_review");
+      setLogs((prev) => [...prev, `[Revise Error] ${err.message}`]);
+      setStatus("awaiting_approval");
+    }
+  };
+
   const handleBuild = async () => {
     if (!threadId) return;
+    const controller = new AbortController();
+    abortRef.current = controller;
+
     setStatus("building");
+    setActiveNode("developer");
     setLogs((prev) => [
       ...prev,
       "[System] Plan approved. Starting Developer -> Reviewer -> Tester...",
@@ -149,16 +265,32 @@ export default function App() {
     try {
       const res = await fetch(`${API_BASE}/api/build/${threadId}`, {
         method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          tasks: serializeTasks(planTasks),
+          architecture,
+        }),
+        signal: controller.signal,
       });
       if (!res.ok) throw new Error(`HTTP ${res.status}: ${await res.text()}`);
       await consumeEventStream(res);
     } catch (err) {
-      setLogs((prev) => [...prev, `[Stream Error] ${err.message}`]);
+      if (err.name === "AbortError") {
+        setLogs((prev) => [...prev, "[System] Build stream disconnected by user."]);
+      } else {
+        setLogs((prev) => [...prev, `[Stream Error] ${err.message}`]);
+      }
+      setActiveNode("");
       setStatus("idle");
+    } finally {
+      abortRef.current = null;
     }
   };
 
   const handleResume = async () => {
+    const controller = new AbortController();
+    abortRef.current = controller;
+
     setStatus("building");
     setLogs((prev) => [...prev, `[System] Resuming from checkpoint in ${projectDir}...`]);
 
@@ -167,22 +299,50 @@ export default function App() {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(buildPayload()),
+        signal: controller.signal,
       });
       if (!res.ok) throw new Error(`HTTP ${res.status}: ${await res.text()}`);
       await consumeEventStream(res);
     } catch (err) {
-      setLogs((prev) => [...prev, `[Resume Error] ${err.message}`]);
+      if (err.name === "AbortError") {
+        setLogs((prev) => [...prev, "[System] Resume stream disconnected by user."]);
+      } else {
+        setLogs((prev) => [...prev, `[Resume Error] ${err.message}`]);
+      }
+      setActiveNode("");
       setStatus("idle");
+    } finally {
+      abortRef.current = null;
     }
   };
 
-  const isBusy = status === "planning" || status === "building";
+  const handleStop = () => {
+    if (abortRef.current && !abortRef.current.signal.aborted) {
+      abortRef.current.abort();
+    }
+  };
+
+  // Inline Task List Helpers
+  const updateTaskField = (index, field, value) => {
+    setPlanTasks((prev) => prev.map((t, i) => (i === index ? { ...t, [field]: value } : t)));
+  };
+
+  const removeTask = (index) => {
+    setPlanTasks((prev) => prev.filter((_, i) => i !== index));
+  };
+
+  const addEmptyTask = () => {
+    setPlanTasks((prev) => [...prev, { path: "", instructions: "", depsText: "" }]);
+  };
+
+  const isBusy = status === "planning" || status === "revising" || status === "building";
+  const canEditPlan = status === "awaiting_approval";
 
   return (
     <div style={layoutStyle}>
       {/* Sidebar */}
       <aside style={sidebarStyle}>
-        <h2 style={{ marginTop: 0, fontSize: 18 }}>Multi-Agent Studio</h2>
+        <h2 style={{ marginTop: 0, fontSize: 18 }}>Hybrid Code Forge</h2>
 
         <label style={labelStyle}>Target Project Folder</label>
         <input
@@ -197,6 +357,18 @@ export default function App() {
           value={testCmd}
           onChange={(e) => setTestCmd(e.target.value)}
         />
+        <div style={{ display: "flex", gap: 6, marginBottom: 12 }}>
+          {TEST_PRESETS.map((preset) => (
+            <button
+              key={preset.label}
+              type="button"
+              onClick={() => setTestCmd(preset.cmd)}
+              style={chipBtnStyle}
+            >
+              {preset.label}
+            </button>
+          ))}
+        </div>
 
         <label style={labelStyle}>Max Fix Retries: {maxRetries}</label>
         <input
@@ -236,45 +408,184 @@ export default function App() {
 
       {/* Main Workspace */}
       <main style={mainStyle}>
+        {/* Pipeline Stage Bar */}
+        <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+          {PIPELINE_STAGES.map((stage) => {
+            const isActive = activeNode === stage;
+            return (
+              <span
+                key={stage}
+                style={{
+                  fontSize: 11,
+                  padding: "4px 10px",
+                  borderRadius: 999,
+                  textTransform: "uppercase",
+                  letterSpacing: 0.5,
+                  fontWeight: 600,
+                  background: isActive ? "#2563eb" : "#1e293b",
+                  color: isActive ? "#fff" : "#94a3b8",
+                  border: `1px solid ${isActive ? "#60a5fa" : "#334155"}`,
+                }}
+              >
+                {stage.replace("_", " ")}
+              </span>
+            );
+          })}
+        </div>
+
         <textarea
           rows={4}
-          placeholder="Describe what you want to build (React, Python, Spring Boot, etc.)..."
+          placeholder="Describe what you want to build or modify (name existing files for targeted refactors)..."
           value={task}
           onChange={(e) => setTask(e.target.value)}
-          style={{ ...inputStyle, width: "100%", resize: "vertical", fontSize: 14 }}
+          style={{ ...inputStyle, width: "100%", resize: "vertical", fontSize: 14, marginBottom: 0 }}
         />
 
-        <div style={{ display: "flex", gap: 12, flexWrap: "wrap" }}>
+        <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
           <button onClick={handlePlan} disabled={isBusy} style={btnPrimary}>
             {status === "planning" ? "Planning..." : "1. Run Architect (Plan)"}
           </button>
 
-          {status === "awaiting_approval" && (
+          {canEditPlan && (
             <button onClick={handleBuild} style={btnSuccess}>
-              2. Approve & Build Project
+              2. Approve & Build As-Is ({planTasks.length} files)
             </button>
           )}
 
           <button onClick={handleResume} disabled={isBusy} style={btnSecondary}>
             Resume Checkpoint
           </button>
+
+          {status === "building" && (
+            <button onClick={handleStop} style={btnDanger}>
+              Stop Stream
+            </button>
+          )}
         </div>
 
-        {architecture && (
-          <section style={panelStyle}>
-            <h3 style={{ marginTop: 0 }}>
-              Architecture Plan ({pendingFiles.length} files)
-            </h3>
-            <pre style={{ whiteSpace: "pre-wrap", fontSize: 13, margin: 0 }}>
-              {architecture}
-            </pre>
+        {/* Plan Review, Assumptions/Risks & Inline Task Editor */}
+        {(architecture || planTasks.length > 0) && (
+          <section style={{ ...panelStyle, maxHeight: 520 }}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 10 }}>
+              <h3 style={{ margin: 0, fontSize: 15 }}>
+                Architecture & Plan ({planTasks.length} files)
+              </h3>
+              {canEditPlan && (
+                <button type="button" onClick={addEmptyTask} style={chipBtnStyle}>
+                  + Add File Task
+                </button>
+              )}
+            </div>
+
+            {/* Assumptions & Risks */}
+            {(assumptions.length > 0 || risks.length > 0) && (
+              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12, marginBottom: 12 }}>
+                <div style={calloutBlue}>
+                  <strong style={{ fontSize: 12, color: "#93c5fd" }}>Assumptions</strong>
+                  <ul style={listStyle}>
+                    {assumptions.map((a, i) => (
+                      <li key={i}>{a}</li>
+                    ))}
+                  </ul>
+                </div>
+                <div style={calloutAmber}>
+                  <strong style={{ fontSize: 12, color: "#fcd34d" }}>Risks / Watchouts</strong>
+                  <ul style={listStyle}>
+                    {risks.map((r, i) => (
+                      <li key={i}>{r}</li>
+                    ))}
+                  </ul>
+                </div>
+              </div>
+            )}
+
+            {/* Editable Architecture Markdown */}
+            <label style={labelStyle}>ARCHITECTURE.md</label>
+            <textarea
+              rows={5}
+              readOnly={!canEditPlan}
+              value={architecture}
+              onChange={(e) => setArchitecture(e.target.value)}
+              style={{ ...inputStyle, fontFamily: "Consolas, monospace", fontSize: 12, resize: "vertical" }}
+            />
+
+            {/* Editable File Tasks */}
+            <label style={labelStyle}>Queued File Tasks (executed in order)</label>
+            <div style={{ display: "flex", flexDirection: "column", gap: 10, marginBottom: 12 }}>
+              {planTasks.map((t, idx) => (
+                <div key={idx} style={taskCardStyle}>
+                  <div style={{ display: "flex", gap: 8, marginBottom: 6 }}>
+                    <input
+                      readOnly={!canEditPlan}
+                      placeholder="Relative path (e.g., src/limiter.java)"
+                      value={t.path}
+                      onChange={(e) => updateTaskField(idx, "path", e.target.value)}
+                      style={{ ...inputStyle, marginBottom: 0, flex: 2, fontFamily: "Consolas, monospace", fontSize: 12 }}
+                    />
+                    <input
+                      readOnly={!canEditPlan}
+                      placeholder="Dependencies (comma-separated)"
+                      value={t.depsText}
+                      onChange={(e) => updateTaskField(idx, "depsText", e.target.value)}
+                      style={{ ...inputStyle, marginBottom: 0, flex: 2, fontSize: 12 }}
+                    />
+                    {canEditPlan && (
+                      <button
+                        type="button"
+                        onClick={() => removeTask(idx)}
+                        style={{ ...chipBtnStyle, background: "#7f1d1d", color: "#fecaca" }}
+                      >
+                        Remove
+                      </button>
+                    )}
+                  </div>
+                  <textarea
+                    rows={2}
+                    readOnly={!canEditPlan}
+                    placeholder="Instructions for this file..."
+                    value={t.instructions}
+                    onChange={(e) => updateTaskField(idx, "instructions", e.target.value)}
+                    style={{ ...inputStyle, marginBottom: 0, fontSize: 12, resize: "vertical" }}
+                  />
+                </div>
+              ))}
+            </div>
+
+            {/* Revision Feedback Box */}
+            {canEditPlan && (
+              <div style={{ borderTop: "1px solid #334155", paddingTop: 12 }}>
+                <label style={labelStyle}>
+                  Request Changes & Re-evaluate (user edits above are locked as hard constraints)
+                </label>
+                <div style={{ display: "flex", gap: 8 }}>
+                  <input
+                    placeholder="e.g., Use Java 21 records, drop H2, or sync dependencies after my edits..."
+                    value={planFeedback}
+                    onChange={(e) => setPlanFeedback(e.target.value)}
+                    style={{ ...inputStyle, marginBottom: 0, flex: 1 }}
+                  />
+                  <button
+                    type="button"
+                    onClick={handleRevisePlan}
+                    disabled={isBusy}
+                    style={btnWarning}
+                  >
+                    {status === "revising" ? "Re-evaluating..." : "Re-evaluate Plan"}
+                  </button>
+                </div>
+              </div>
+            )}
           </section>
         )}
 
-        <section style={{ ...panelStyle, flex: 1, background: "#020617", maxHeight: "none" }}>
-          <h3 style={{ marginTop: 0, fontSize: 14, color: "#94a3b8" }}>
-            Live Agent Logs
-          </h3>
+        {/* Live Logs */}
+        <section style={{ ...panelStyle, flex: 1, background: "#020617", maxHeight: "none", minHeight: 220 }}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
+            <h3 style={{ margin: 0, fontSize: 14, color: "#94a3b8" }}>Live Agent Logs</h3>
+            <button type="button" onClick={() => setLogs([])} style={chipBtnStyle}>
+              Clear
+            </button>
+          </div>
           <pre
             style={{
               whiteSpace: "pre-wrap",
@@ -286,6 +597,7 @@ export default function App() {
           >
             {logs.length ? logs.join("\n") : "Waiting for prompt..."}
           </pre>
+          <div ref={logEndRef} />
         </section>
       </main>
     </div>
@@ -334,12 +646,13 @@ const mainStyle = {
   padding: 24,
   display: "flex",
   flexDirection: "column",
-  gap: 16,
+  gap: 14,
   overflowY: "auto",
 };
 const labelStyle = { display: "block", fontSize: 12, color: "#94a3b8", marginBottom: 4 };
 const inputStyle = {
   width: "100%",
+  boxSizing: "border-box",
   padding: "8px 10px",
   marginBottom: 8,
   background: "#1e293b",
@@ -365,6 +678,16 @@ const btnSuccess = {
   cursor: "pointer",
   fontWeight: 600,
 };
+const btnWarning = {
+  padding: "10px 16px",
+  background: "#d97706",
+  color: "#fff",
+  border: "none",
+  borderRadius: 6,
+  cursor: "pointer",
+  fontWeight: 600,
+  whiteSpace: "nowrap",
+};
 const btnSecondary = {
   padding: "10px 18px",
   background: "#475569",
@@ -374,11 +697,54 @@ const btnSecondary = {
   cursor: "pointer",
   fontWeight: 600,
 };
+const btnDanger = {
+  padding: "10px 16px",
+  background: "#dc2626",
+  color: "#fff",
+  border: "none",
+  borderRadius: 6,
+  cursor: "pointer",
+  fontWeight: 600,
+};
+const chipBtnStyle = {
+  padding: "4px 10px",
+  fontSize: 11,
+  background: "#334155",
+  color: "#e2e8f0",
+  border: "none",
+  borderRadius: 4,
+  cursor: "pointer",
+  fontWeight: 600,
+};
 const panelStyle = {
   padding: 16,
   background: "#1e293b",
   borderRadius: 8,
   border: "1px solid #334155",
   overflowY: "auto",
-  maxHeight: 340,
+};
+const taskCardStyle = {
+  padding: 10,
+  background: "#0f172a",
+  borderRadius: 6,
+  border: "1px solid #334155",
+};
+const calloutBlue = {
+  padding: 10,
+  background: "#0f172a",
+  borderRadius: 6,
+  borderLeft: "3px solid #3b82f6",
+};
+const calloutAmber = {
+  padding: 10,
+  background: "#0f172a",
+  borderRadius: 6,
+  borderLeft: "3px solid #f59e0b",
+};
+const listStyle = {
+  margin: "6px 0 0 0",
+  paddingLeft: 18,
+  fontSize: 12,
+  lineHeight: 1.5,
+  color: "#cbd5e1",
 };
